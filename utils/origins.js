@@ -36,7 +36,14 @@ function getAllowedOrigins() {
 
 function isOriginAllowed(origin, allowed = getAllowedOrigins()) {
   if (!origin) return true;
-  return allowed.has(origin);
+  if (allowed.has(origin)) return true;
+  if (process.env.NODE_ENV === "production") return false;
+  try {
+    const host = new URL(origin).hostname;
+    return host === "localhost" || host === "127.0.0.1";
+  } catch (error) {
+    return false;
+  }
 }
 
 module.exports = { getAllowedOrigins, isOriginAllowed, parseOrigins };
