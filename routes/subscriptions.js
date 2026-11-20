@@ -66,8 +66,11 @@ const pricedCheckout = (body) => {
   const quote = plan ? quoteTerm(plan, body.months) : null;
   if (!plan || !quote) return { error: "Select a plan and a billing period" };
   const couponCode = String(body.coupon || "").trim();
-  const coupon = couponCode ? lookupCoupon(couponCode) : null;
+  const coupon = couponCode
+    ? lookupCoupon(couponCode, { plan: plan.key, months: quote.months })
+    : null;
   if (couponCode && !coupon) return { error: "That coupon is not valid" };
+  if (coupon?.error) return { error: coupon.error };
   const priced = priceAfterCoupon(quote.amount, coupon);
   return { plan, quote, coupon, priced };
 };
