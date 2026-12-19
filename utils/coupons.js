@@ -1,5 +1,7 @@
-// Built-in offers. Business yearly list price is 200000; 50% charges 100000.
+const { planLabel } = require("./plans");
+
 const BUILTIN_COUPONS = [
+  { code: "SUITE6M", percent: 50, plan: "business", months: 6 },
   { code: "SUITE1Y", percent: 50, plan: "business", months: 12 },
 ];
 
@@ -46,8 +48,13 @@ const lookupCoupon = (code, { plan, months } = {}) => {
   const wrongPlan = found.plan && planKey && found.plan !== planKey;
   const wrongTerm = found.months && term && found.months !== term;
   if (wrongPlan || wrongTerm) {
+    const planText = found.plan ? `the ${planLabel(found.plan)} plan` : "";
+    const termText = found.months === 12
+      ? "1 year"
+      : `${found.months} ${found.months === 1 ? "month" : "months"}`;
+    const restriction = [planText, found.months && termText].filter(Boolean).join(" for ");
     return {
-      error: "This coupon is only for the Business plan for 1 year.",
+      error: `This coupon is only for ${restriction}.`,
     };
   }
   return { code: key, ...found };

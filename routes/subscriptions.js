@@ -1,9 +1,10 @@
 const express = require("express");
+const { randomBytes } = require("node:crypto");
 const moment = require("moment");
 const db = require("../models");
 const { authenticate, requirePermission } = require("../middleware/auth");
 const squad = require("../services/squad");
-const { activateSubscription } = require("../services/orders");
+const { activateSubscription, readMeta } = require("../services/orders");
 const { notifySubscription } = require("../services/notify");
 const { errorResponse, successResponse } = require("../utils/helpers");
 const { isOriginAllowed } = require("../utils/origins");
@@ -31,8 +32,8 @@ const billingReturnUrl = (requested, reference) => {
 router.get("/plans", authenticate, async (req, res) => {
   const business = await db.Business.findByPk(req.user.businessId);
   const latest = await db.Subscription.findOne({
-    where: { businessId: business.id },
-    order: [["createdAt", "DESC"]],
+    where: { businessId: business.id, status: { [db.Sequelize.Op.ne]: "pending" } },
+    order: [["updatedAt", "DESC"]],
   });
 
   res.json(
@@ -62,7 +63,7 @@ router.get("/plans", authenticate, async (req, res) => {
 });
 
 const pricedCheckout = (body) => {
-  const plan = PLANS[body.plan];
+  const plan = Object.hasOwn(PLANS, body.plan) ? PLANS[body.plan] : null;
   const quote = plan ? quoteTerm(plan, body.months) : null;
   if (!plan || !quote) return { error: "Select a plan and a billing period" };
   const couponCode = String(body.coupon || "").trim();
@@ -74,6 +75,103 @@ const pricedCheckout = (body) => {
   const priced = priceAfterCoupon(quote.amount, coupon);
   return { plan, quote, coupon, priced };
 };
+
+const subscriptionDetails = ({ plan, quote, coupon, priced }) => ({
+  plan: plan.key,
+  status: "pending",
+  amount: priced.amount,
+  currency: "NGN",
+  metadata: {
+    interval: quote.months === 12 ? "year" : "month",
+    months: quote.months,
+    listPrice: quote.listPrice,
+    termAmount: quote.amount,
+    ...(coupon ? { coupon: coupon.code, couponPercent: coupon.percent } : {}),
+  },
+});
+
+// Only explicitly saved invoices belong here, not abandoned pay-now checkouts.
+const invoiceFilter = (businessId) => ({
+  businessId,
+  metadata: { invoiceNumber: { [db.Sequelize.Op.like]: "INV-%" } },
+});
+
+const invoiceSummary = (subscription) => {
+  const meta = readMeta(subscription.metadata);
+  return {
+    id: subscription.id,
+    number: meta.invoiceNumber,
+    billedTo: meta.billedTo,
+    createdAt: subscription.createdAt,
+    status: subscription.currentPeriodStart ? "paid" : "unpaid",
+    paymentReference: subscription.status === "pending" ? subscription.paymentReference : null,
+    plan: subscription.plan,
+    planName: planLabel(subscription.plan),
+    months: meta.months,
+    listPrice: meta.listPrice,
+    termAmount: meta.termAmount,
+    coupon: meta.coupon,
+    amount: Number(subscription.amount),
+    currency: subscription.currency,
+  };
+};
+
+router.get("/invoices", authenticate, requirePermission("billing.manage"), async (req, res) => {
+  try {
+    const invoices = await db.Subscription.findAll({
+      where: invoiceFilter(req.user.businessId),
+      order: [["createdAt", "DESC"]],
+    });
+    res.json(successResponse("Subscription invoices", invoices.map(invoiceSummary)));
+  } catch (error) {
+    res.status(500).json(errorResponse("Could not load invoices", error.message));
+  }
+});
+
+router.post("/invoices", authenticate, requirePermission("billing.manage"), async (req, res) => {
+  try {
+    const result = pricedCheckout(req.body);
+    if (result.error) return res.status(400).json(errorResponse(result.error));
+    const details = subscriptionDetails(result);
+    if (details.amount === 0) {
+      return res.status(400).json(errorResponse("No payment is due. Continue to activate your plan."));
+    }
+    const businessId = req.user.businessId;
+    const invoice = await db.sequelize.transaction(async (transaction) => {
+      // Serialize saves for this business so retries return the same unpaid invoice.
+      const business = await db.Business.findByPk(businessId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      const pending = await db.Subscription.findAll({
+        where: {
+          ...invoiceFilter(businessId),
+          status: "pending",
+          plan: details.plan,
+          amount: details.amount,
+        },
+        transaction,
+      });
+      const existing = pending.find((item) => {
+        const meta = readMeta(item.metadata);
+        return meta.months === details.metadata.months && meta.coupon === details.metadata.coupon;
+      });
+      if (existing) return existing;
+      return db.Subscription.create({
+        ...details,
+        businessId,
+        metadata: {
+          ...details.metadata,
+          invoiceNumber: `INV-${randomBytes(6).toString("hex").toUpperCase()}`,
+          billedTo: business.name,
+        },
+      }, { transaction });
+    });
+    res.json(successResponse("Invoice saved", invoiceSummary(invoice)));
+  } catch (error) {
+    res.status(500).json(errorResponse("Could not save invoice", error.message));
+  }
+});
 
 router.post("/quote", authenticate, (req, res) => {
   const result = pricedCheckout(req.body);
@@ -97,21 +195,87 @@ router.post("/quote", authenticate, (req, res) => {
   );
 });
 
+const startPayment = async (subscription, req, email, transaction) => {
+  const { businessId, plan, currency } = subscription;
+  const { interval, months, listPrice, coupon, couponPercent, invoiceNumber } = readMeta(subscription.metadata);
+  const hosted = invoiceNumber && req.body.hosted === true;
+  if (hosted && !squad.isConfigured()) {
+    throw Object.assign(new Error("Configure Squad before generating a payment QR code"), { status: 400 });
+  }
+  const amount = Number(subscription.amount);
+  const customerName = `${req.user.firstName} ${req.user.lastName}`;
+  const paymentDetails = {
+    businessId,
+    referenceType: "subscription",
+    referenceId: subscription.id,
+    provider: "squad",
+    status: "pending",
+  };
+  // An invoice can be reopened after leaving Squad. Resume the same payment.
+  let payment = transaction && await db.Payment.findOne({ where: paymentDetails, transaction });
+  if (payment && squad.isConfigured() && readMeta(payment.metadata).mock) {
+    await payment.update({ status: "failed" }, { transaction });
+    payment = null;
+  }
+  let publicKey = squad.SQUAD_PUBLIC_KEY;
+  if (!payment) {
+    const reference = invoiceNumber ? `SUB${randomBytes(10).toString("hex")}` : subscription.paymentReference;
+    const callback = billingReturnUrl(req.body.callbackUrl, reference);
+    // A phone scanning the QR cannot return to the desktop's localhost.
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(new URL(callback).hostname);
+    const initiated = await squad.initiatePayment({
+      email,
+      amount,
+      currency,
+      customerName,
+      transactionRef: reference,
+      callbackUrl: hosted && local ? undefined : callback,
+      isRecurring: false,
+      metadata: {
+        type: "subscription", plan, interval, months, businessId, subscriptionId: subscription.id,
+        ...(invoiceNumber ? { invoiceNumber } : {}),
+      },
+    });
+    if (hosted && !initiated.checkout_url) {
+      throw Object.assign(new Error("Squad did not return a hosted checkout link"), { status: 400 });
+    }
+    publicKey = initiated.public_key;
+    payment = await db.Payment.create({
+      ...paymentDetails,
+      providerReference: initiated.transaction_ref || reference,
+      amount,
+      currency,
+      checkoutUrl: initiated.checkout_url,
+      metadata: {
+        mock: Boolean(initiated.mock), plan, interval, months, listPrice,
+        ...(coupon ? { coupon, couponPercent } : {}),
+      },
+    }, { transaction });
+  }
+  if (invoiceNumber && !readMeta(payment.metadata).mock && !subscription.paymentReference) {
+    await subscription.update({ paymentReference: payment.providerReference }, { transaction });
+  }
+  return successResponse("Complete payment with Squad", {
+    subscription,
+    payment: {
+      reference: payment.providerReference,
+      checkoutUrl: payment.checkoutUrl,
+      mock: Boolean(readMeta(payment.metadata).mock),
+      publicKey,
+      amount,
+      email,
+      customerName,
+      currency,
+    },
+  });
+};
+
 router.post(
   "/checkout",
   authenticate,
   requirePermission("billing.manage"),
   async (req, res) => {
     try {
-      const result = pricedCheckout(req.body);
-      if (result.error) {
-        return res.status(400).json(errorResponse(result.error));
-      }
-      const { plan, quote, coupon, priced } = result;
-      const listPrice = quote.listPrice;
-      const amount = priced.amount;
-      const interval = quote.months === 12 ? "year" : "month";
-
       const business = await db.Business.findByPk(req.user.businessId);
       const email = req.user.email || business.email;
       if (!email) {
@@ -119,27 +283,35 @@ router.post(
           .status(400)
           .json(errorResponse("Add an email on your profile before paying"));
       }
-      const reference = `SUB${business.id.slice(-6).toUpperCase()}${Date.now()}`;
+      if (req.body.invoiceId) {
+        const response = await db.sequelize.transaction(async (transaction) => {
+          const invoice = await db.Subscription.findOne({
+            where: { ...invoiceFilter(business.id), id: String(req.body.invoiceId) },
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+          });
+          if (!invoice || invoice.status !== "pending") return null;
+          return startPayment(invoice, req, email, transaction);
+        });
+        if (!response) {
+          return res.status(409).json(errorResponse("Invoice is no longer available for payment"));
+        }
+        return res.json(response);
+      }
 
+      const result = pricedCheckout(req.body);
+      if (result.error) return res.status(400).json(errorResponse(result.error));
+      const { plan, quote, coupon } = result;
+      const details = subscriptionDetails(result);
+      const { interval, listPrice } = details.metadata;
+      const reference = `SUB${business.id.slice(-6).toUpperCase()}${Date.now()}`;
       const subscription = await db.Subscription.create({
+        ...details,
         businessId: business.id,
-        plan: plan.key,
-        status: "pending",
-        amount,
-        currency: "NGN",
         paymentReference: reference,
-        metadata: {
-          interval,
-          months: quote.months,
-          listPrice,
-          termAmount: quote.amount,
-          ...(coupon
-            ? { coupon: coupon.code, couponPercent: coupon.percent }
-            : {}),
-        },
       });
 
-      if (amount === 0) {
+      if (details.amount === 0) {
         const payment = await db.Payment.create({
           businessId: business.id,
           referenceType: "subscription",
@@ -181,63 +353,7 @@ router.post(
         );
       }
 
-      const callbackUrl = billingReturnUrl(req.body.callbackUrl, reference);
-      const initiated = await squad.initiatePayment({
-        email,
-        amount,
-        currency: "NGN",
-        customerName: `${req.user.firstName} ${req.user.lastName}`,
-        transactionRef: reference,
-        callbackUrl,
-        // Squad rejects recurring charges for this merchant. This payment prepays the selected term.
-        isRecurring: false,
-        metadata: {
-          type: "subscription",
-          plan: plan.key,
-          interval,
-          months: quote.months,
-          businessId: business.id,
-          subscriptionId: subscription.id,
-        },
-      });
-
-      const payment = await db.Payment.create({
-        businessId: business.id,
-        referenceType: "subscription",
-        referenceId: subscription.id,
-        provider: "squad",
-        providerReference: initiated.transaction_ref || reference,
-        amount,
-        currency: "NGN",
-        status: "pending",
-        checkoutUrl: initiated.checkout_url,
-        metadata: {
-          mock: Boolean(initiated.mock),
-          plan: plan.key,
-          interval,
-          months: quote.months,
-          listPrice,
-          ...(coupon
-            ? { coupon: coupon.code, couponPercent: coupon.percent }
-            : {}),
-        },
-      });
-
-      res.json(
-        successResponse("Complete payment with Squad", {
-          subscription,
-          payment: {
-            reference: payment.providerReference,
-            checkoutUrl: payment.checkoutUrl,
-            mock: Boolean(initiated.mock),
-            publicKey: initiated.public_key,
-            amount,
-            email,
-            customerName: `${req.user.firstName} ${req.user.lastName}`,
-            currency: "NGN",
-          },
-        })
-      );
+      res.json(await startPayment(subscription, req, email));
     } catch (error) {
       console.error("Subscription checkout error:", error);
       const providerFailed = Boolean(error.status);
@@ -284,22 +400,13 @@ router.post(
         );
       }
 
-      const meta =
-        typeof payment.metadata === "string"
-          ? (() => {
-              try {
-                return JSON.parse(payment.metadata);
-              } catch {
-                return {};
-              }
-            })()
-          : payment.metadata || {};
+      const meta = readMeta(payment.metadata);
       const wantMock =
         req.body.mock === true ||
         req.body.mock === "true" ||
         req.body.mock === 1 ||
         req.body.mock === "1";
-      const mockComplete = wantMock && Boolean(meta.mock);
+      const mockComplete = wantMock && Boolean(meta.mock) && !squad.isConfigured();
       const verified = mockComplete
         ? { transaction_status: "Success", mock: true }
         : await squad.verifyPayment(payment.providerReference);
@@ -313,34 +420,26 @@ router.post(
         );
       }
 
-      const paid = Number(
-        verified.transaction_amount ?? verified.amount ?? verified.transactionAmount
-      );
-      const expectedNaira = parseFloat(payment.amount);
-      const expectedKobo = Math.round(expectedNaira * 100);
-      const amountMatches =
-        !Number.isFinite(paid) ||
-        paid <= 0 ||
-        paid + 1 >= expectedKobo ||
-        Math.abs(paid - expectedNaira) < 1;
-      if (!amountMatches) {
+      if (!mockComplete && !squad.matchesPayment(payment, verified)) {
         return res
           .status(400)
-          .json(errorResponse("Paid amount does not match this plan"));
+          .json(errorResponse("Payment does not match this plan"));
       }
 
       const subscription = await db.Subscription.findByPk(payment.referenceId);
-      const { business } = await activateSubscription(
+      const { business, alreadyActive } = await activateSubscription(
         subscription,
         payment,
         verified
       );
-      await notifySubscription({
-        business,
-        user: req.user,
-        plan: subscription.plan,
-        status: "active",
-      });
+      if (!alreadyActive) {
+        await notifySubscription({
+          business,
+          user: req.user,
+          plan: subscription.plan,
+          status: "active",
+        });
+      }
 
       res.json(
         successResponse("Subscription activated", {
@@ -364,7 +463,7 @@ router.post(
     const business = await db.Business.findByPk(req.user.businessId);
     const latest = await db.Subscription.findOne({
       where: { businessId: business.id, status: "active" },
-      order: [["createdAt", "DESC"]],
+      order: [["updatedAt", "DESC"]],
     });
     if (latest) {
       await latest.update({

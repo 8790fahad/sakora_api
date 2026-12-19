@@ -55,6 +55,7 @@ const LEGACY_PLANS = {
 // 12 months matches yearlyPrice (2 months free). 24 is 25% off. 48 is 33% off.
 const BILLING_TERMS = [
   { months: 1, payMonths: 1, label: "1 month" },
+  { months: 6, payMonths: 6, label: "6 months" },
   { months: 12, payMonths: 10, label: "12 months" },
   { months: 24, payMonths: 18, label: "24 months" },
   { months: 48, payMonths: 32, label: "48 months", bestValue: true },

@@ -23,7 +23,25 @@ npm run worker          # dedicated queue consumer (optional if embedded workers
 - `npm start` — start production server
 - `npm run worker` — process notification / email jobs (BullMQ when Redis is set)
 - `npm run migrate` — run database migrations
+- `npm run migrate:dev` — migrate an existing Sakora database, then start the development server
 - `npm run seed` — seed the database
+
+### Billing upgrades
+
+Use Node.js 24.6+ or 22.19+ and run `npm ci` after updating the API. For an existing
+Sakora database, run `npm run migrate` before restarting the API. The deployment
+workflow runs this step automatically. Migrations assume the base `businesses`
+and `products` tables already exist.
+
+The npm scripts, PM2 configuration and deployment workflow set `NODE_USE_SYSTEM_CA=1`
+before Node starts. This adds trusted system certificates without disabling TLS
+verification. No manual prefix is needed for `npm run dev`.
+
+`SUITE6M` applies only to six months of Business (₦120,000 → ₦60,000).
+`SUITE1Y` applies only to twelve months of Business (₦200,000 → ₦100,000).
+Both are built in; `BILLING_COUPONS` can override them. Existing invoices retain
+their original amounts. For automatic payment confirmation, point Squad's webhook
+at the public API's `/api/payments/webhook` endpoint.
 
 ## Environment
 

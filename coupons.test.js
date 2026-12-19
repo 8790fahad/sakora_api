@@ -16,6 +16,16 @@ function priced(body) {
   return { amount: next.amount, discount: next.discount || 0, list: quote.amount };
 }
 
+const halfYear = { plan: "business", months: 6, coupon: " suite6m " };
+assert.deepEqual(priced(halfYear), { list: 120000, discount: 60000, amount: 60000 });
+assert.equal(priced({ ...halfYear, coupon: "" }).amount, 120000);
+for (const plan of ["starter", "growth"]) {
+  assert.equal(priced({ ...halfYear, plan }).error, "This coupon is only for the Business plan for 6 months.");
+}
+for (const months of [1, 12, 24, 48]) {
+  assert.equal(priced({ ...halfYear, months }).error, "This coupon is only for the Business plan for 6 months.");
+}
+
 const businessYear = priced({ plan: "business", months: 12, coupon: "SUITE1Y" });
 assert.equal(businessYear.list, 200000);
 assert.equal(businessYear.amount, 100000);

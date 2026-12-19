@@ -3,6 +3,7 @@ const db = require("../models");
 const { notifyPaymentSuccess } = require("./notify");
 const { publishStock } = require("../utils/live");
 const { awardReferralCommission } = require("../utils/referrals");
+const { BILLING_TERMS, planPeriodMonths } = require("../utils/plans");
 
 const fulfillPaidOrder = async (order, payment, extra = {}) => {
   if (order.paymentStatus === "paid") {
@@ -96,45 +97,52 @@ const activateSubscription = async (subscription, payment, extra = {}) => {
   const meta = readMeta(subscription.metadata);
   const payMeta = readMeta(payment.metadata);
   const interval = meta.interval || payMeta.interval || "month";
-  const months = [1, 12, 24, 48].includes(Number(meta.months))
-    ? Number(meta.months)
-    : interval === "year"
-      ? 12
-      : 1;
+  const term = BILLING_TERMS.find((item) => item.months === Number(meta.months));
+  const months = term?.months ?? planPeriodMonths(interval);
 
-  const business = await db.Business.findByPk(subscription.businessId);
-  const existingEnd = moment(business.subscriptionExpiry);
-  const samePlan = business.subscriptionPlan === subscription.plan;
-  const start =
-    samePlan && existingEnd.isValid() && existingEnd.isAfter(moment())
-      ? existingEnd.clone()
-      : moment();
-  const end = start.clone().add(months, "month");
-  await payment.update({
-    status: "success",
-    paidAt: payment.paidAt || new Date(),
-    metadata: { ...(payment.metadata || {}), ...extra, months },
-  });
+  // The browser callback and Squad webhook may confirm the same invoice concurrently.
+  const result = await db.sequelize.transaction(async (transaction) => {
+    const lock = transaction.LOCK.UPDATE;
+    const business = await db.Business.findByPk(subscription.businessId, { transaction, lock });
+    await subscription.reload({ transaction, lock });
+    if (subscription.status !== "pending") {
+      return { subscription, business, alreadyActive: true };
+    }
+    const existingEnd = moment(business.subscriptionExpiry);
+    const samePlan = business.subscriptionPlan === subscription.plan;
+    const start =
+      samePlan && existingEnd.isValid() && existingEnd.isAfter(moment())
+        ? existingEnd.clone()
+        : moment();
+    const end = start.clone().add(months, "month");
+    await payment.update({
+      status: "success",
+      paidAt: payment.paidAt || new Date(),
+      metadata: { ...payMeta, ...extra, months },
+    }, { transaction });
 
-  await subscription.update({
-    status: "active",
-    paymentReference: payment.providerReference,
-    currentPeriodStart: start.toDate(),
-    currentPeriodEnd: end.toDate(),
-  });
+    await subscription.update({
+      status: "active",
+      paymentReference: payment.providerReference,
+      currentPeriodStart: start.toDate(),
+      currentPeriodEnd: end.toDate(),
+    }, { transaction });
 
-  await business.update({
-    subscriptionPlan: subscription.plan,
-    subscriptionExpiry: end.toDate(),
+    await business.update({
+      subscriptionPlan: subscription.plan,
+      subscriptionExpiry: end.toDate(),
+    }, { transaction });
+    return { subscription, business };
   });
+  if (result.alreadyActive) return result;
 
   try {
-    await awardReferralCommission({ business, subscription, payment });
+    await awardReferralCommission({ ...result, payment });
   } catch (error) {
     console.error("Referral commission award failed:", error.message);
   }
 
-  return { subscription, business };
+  return result;
 };
 
-module.exports = { fulfillPaidOrder, activateSubscription };
+module.exports = { fulfillPaidOrder, activateSubscription, readMeta };

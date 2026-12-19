@@ -30,6 +30,7 @@ jobs:
             git fetch origin main
             git reset --hard origin/main
             git clean -fd -e .env -e tmp -e node_modules -e server.log
+            export NODE_USE_SYSTEM_CA=1
             npm ci --omit=dev
             if ! grep -q '^BILLING_COUPONS=' .env; then
               printf '\nBILLING_COUPONS=SAKORA100:100\n' >> .env

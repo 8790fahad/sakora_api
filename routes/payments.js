@@ -27,11 +27,12 @@ const applyPayment = async (providerReference, extra = {}) => {
   if (payment.referenceType === "subscription") {
     const subscription = await db.Subscription.findByPk(payment.referenceId);
     if (subscription) {
-      const { business } = await activateSubscription(
+      const { business, alreadyActive } = await activateSubscription(
         subscription,
         payment,
         extra
       );
+      if (alreadyActive) return payment;
       const owner = await db.User.findOne({
         where: { businessId: business.id, role: "owner" },
       });
@@ -84,6 +85,12 @@ router.post("/webhook", async (req, res) => {
       payload?.transaction_status || payload?.data?.transaction_status;
 
     if (transactionRef && squad.isSuccessful(status)) {
+      if (
+        payment?.referenceType === "subscription" &&
+        !squad.matchesPayment(payment, payload.data || payload)
+      ) {
+        return res.status(400).json(errorResponse("Payment does not match this subscription"));
+      }
       await applyPayment(transactionRef, payload);
     }
 

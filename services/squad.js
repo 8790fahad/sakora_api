@@ -117,6 +117,17 @@ const verifyPayment = async (transactionRef, credentials = null) => {
 const isSuccessful = (status) =>
   String(status || "").toLowerCase() === "success";
 
+const matchesPayment = (payment, result) => {
+  const paid = Number(result.transaction_amount ?? result.amount ?? result.transactionAmount);
+  const reference = result.transaction_ref ?? result.transactionRef;
+  const currency = result.currency ?? result.currency_code;
+  return (
+    paid > 0 && paid === toKobo(payment.amount) &&
+    (!reference || reference === payment.providerReference) &&
+    (!currency || currency === payment.currency)
+  );
+};
+
 const timingSafeEqualHex = (a, b) => {
   const left = Buffer.from(String(a || ""), "utf8");
   const right = Buffer.from(String(b || ""), "utf8");
@@ -148,6 +159,7 @@ module.exports = {
   initiatePayment,
   verifyPayment,
   isSuccessful,
+  matchesPayment,
   verifyWebhookSignature,
   SQUAD_PUBLIC_KEY,
   FRONTEND_URL,
