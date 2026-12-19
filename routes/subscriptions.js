@@ -8,7 +8,7 @@ const { activateSubscription, readMeta } = require("../services/orders");
 const { notifySubscription } = require("../services/notify");
 const { errorResponse, successResponse } = require("../utils/helpers");
 const { isOriginAllowed } = require("../utils/origins");
-const { PLANS, BILLING_TERMS, quoteTerm, planLabel } = require("../utils/plans");
+const { PLANS, BILLING_TERMS, quoteTerm, planLabel, planPeriodMonths } = require("../utils/plans");
 const { lookupCoupon, priceAfterCoupon } = require("../utils/coupons");
 
 const router = express.Router();
@@ -125,6 +125,61 @@ router.get("/invoices", authenticate, requirePermission("billing.manage"), async
     res.json(successResponse("Subscription invoices", invoices.map(invoiceSummary)));
   } catch (error) {
     res.status(500).json(errorResponse("Could not load invoices", error.message));
+  }
+});
+
+router.get("/receipts", authenticate, requirePermission("billing.manage"), async (req, res) => {
+  try {
+    const { businessId } = req.user;
+    const { Op } = db.Sequelize;
+    const payments = await db.Payment.findAll({
+      where: {
+        businessId,
+        referenceType: "subscription",
+        provider: "squad",
+        status: "success",
+        amount: { [Op.gt]: 0 },
+        paidAt: { [Op.ne]: null },
+      },
+      order: [["paidAt", "DESC"]],
+    });
+    const subscriptions = await db.Subscription.findAll({
+      where: { businessId, id: payments.map((payment) => payment.referenceId) },
+    });
+    const byId = new Map(subscriptions.map((item) => [item.id, item]));
+    const receipts = [];
+    for (const payment of payments) {
+      const subscription = byId.get(payment.referenceId);
+      const paymentMeta = readMeta(payment.metadata);
+      if (
+        !subscription?.currentPeriodStart || paymentMeta.mock ||
+        subscription.paymentReference !== payment.providerReference ||
+        subscription.currency !== payment.currency ||
+        Number(subscription.amount) !== Number(payment.amount)
+      ) continue;
+
+      // A renewal can start in the future. Use settlement time, not the plan start date.
+      const meta = readMeta(subscription.metadata);
+      const amount = Number(payment.amount);
+      receipts.push({
+        number: `RCT-${payment.id.replace(/-/g, "").slice(0, 16).toUpperCase()}`,
+        invoiceNumber: meta.invoiceNumber || null,
+        billedTo: meta.billedTo || req.user.business?.name,
+        paidAt: payment.paidAt,
+        paymentReference: payment.providerReference,
+        provider: "Squad",
+        planName: planLabel(subscription.plan),
+        months: meta.months || paymentMeta.months || planPeriodMonths(meta.interval),
+        listPrice: meta.listPrice ?? amount,
+        termAmount: meta.termAmount ?? amount,
+        coupon: meta.coupon,
+        amount,
+        currency: payment.currency,
+      });
+    }
+    res.json(successResponse("Subscription receipts", receipts));
+  } catch (error) {
+    res.status(500).json(errorResponse("Could not load payment receipts", error.message));
   }
 });
 
@@ -307,6 +362,7 @@ router.post(
       const reference = `SUB${business.id.slice(-6).toUpperCase()}${Date.now()}`;
       const subscription = await db.Subscription.create({
         ...details,
+        metadata: { ...details.metadata, billedTo: business.name },
         businessId: business.id,
         paymentReference: reference,
       });

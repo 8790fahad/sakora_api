@@ -85,6 +85,7 @@ test("save, reopen, and settle a subscription invoice exactly once", {
   const pay = { invoiceId: invoice.id, plan: "starter", months: 1, amount: 1 };
   user.role = "staff";
   await request("invoices", undefined, 403);
+  await request("receipts", undefined, 403);
   await request("invoices", order, 403);
   await request("checkout", pay, 403);
   user.role = "owner";
@@ -111,17 +112,30 @@ test("save, reopen, and settle a subscription invoice exactly once", {
   };
   await request("payments/webhook", webhook, 400);
   assert.equal((await request("invoices"))[0].status, "unpaid");
+  assert.deepEqual(await request("receipts"), []);
   amountPaid = 10000000;
   const verified = await request("verify", { reference: payment.reference });
   assert.equal(verified.plan, "business");
   const paidExpiry = (await request("plans")).current.expiry;
   assert.ok(paidExpiry);
   assert.equal((await request("invoices"))[0].status, "paid");
+  const [receipt] = await request("receipts");
+  assert.match(receipt.number, /^RCT-[A-F0-9]{16}$/);
+  assert.equal(receipt.paymentReference, payment.reference);
+  assert.equal(receipt.invoiceNumber, invoice.number);
+  assert.equal(receipt.billedTo, business.name);
+  assert.equal(receipt.amount, 100000);
+  assert.ok(receipt.paidAt);
+  assert.equal(receipt.provider, "Squad");
+  user.businessId = other.id;
+  assert.deepEqual(await request("receipts"), []);
+  user.businessId = business.id;
   await request("checkout", pay, 409);
   webhook.Body.amount = amountPaid;
   await request("payments/webhook", webhook);
   assert.equal((await request("plans")).current.expiry, paidExpiry);
   assert.equal(notify.mock.callCount(), 1);
+  assert.deepEqual(await request("receipts"), [receipt]);
 
   const direct = await request("checkout", { plan: "starter", months: 48 });
   assert.equal(direct.payment.amount, 128000);
@@ -149,7 +163,21 @@ test("save, reopen, and settle a subscription invoice exactly once", {
   amountPaid = 6000000;
   await request("verify", { reference: renewal.payment.reference });
   assert.equal((await request("plans")).current.expiry, moment.utc(paidExpiry).add(6, "months").toISOString());
+  const discounted = (await request("receipts")).find((item) => item.invoiceNumber === halfYear.number);
+  assert.equal(discounted.amount, 60000);
+  assert.equal(discounted.coupon, "SUITE6M");
+  assert.equal(discounted.months, 6);
+  assert.ok(new Date(discounted.paidAt) < new Date(paidExpiry));
+
+  await request("payments/webhook", {
+    Body: { transaction_ref: direct.payment.reference, transaction_status: "Success", amount: 12800000 },
+  });
+  const directReceipt = (await request("receipts")).find((item) => item.paymentReference === direct.payment.reference);
+  assert.equal(directReceipt.invoiceNumber, null);
+  assert.equal(directReceipt.amount, 128000);
+  assert.equal(directReceipt.billedTo, business.name);
 
   const free = await request("checkout", { ...order, coupon: "ALL" });
   assert.equal(free.activated, true);
+  assert.equal((await request("receipts")).length, 3);
 });
